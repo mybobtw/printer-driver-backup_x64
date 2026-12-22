@@ -1,4 +1,5 @@
 # build outputs
+build/
 *.exe
 *.obj
 *.res
@@ -8,9 +9,6 @@
 *.lib
 *.manifest
 version.h
-app-logo.ico
-app-logo.png
-WRAP-logo.ico
 
 # machine-specific data
 *.log

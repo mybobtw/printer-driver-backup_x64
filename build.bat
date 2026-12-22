@@ -1,6 +1,7 @@
 @echo off
 setlocal
 chcp 65001 >nul
+if not exist "%~dp0build" mkdir "%~dp0build"
 cd /d "%~dp0"
 
 set "VSWHERE=%ProgramFiles(x86)%\Microsoft Visual Studio\Installer\vswhere.exe"
@@ -14,121 +15,89 @@ if not exist "%VSPATH%\VC\Auxiliary\Build\vcvars64.bat" goto :err_vs
 call "%VSPATH%\VC\Auxiliary\Build\vcvars64.bat" >nul
 if errorlevel 1 goto :err_vcvars
 
-if not exist "%~dp0powerpoint.svg" goto :err_png
+call :clean
+echo [1/4] Generate version.h...
+cl.exe /nologo /EHsc /MT /utf-8 /W3 "%~dp0src\genver.cpp" /Fe:genver.exe >nul
+if errorlevel 1 goto :err_ver
+.\genver.exe
+if errorlevel 1 goto :err_ver
 
-echo [1/3] Render SVG logo to PNG and ICO...
-set "ICO_PNG=%~dp0app-logo.png"
-set "ICO_OUT=%~dp0app-logo.ico"
-powershell -NoProfile -ExecutionPolicy Bypass -Command "$t=[IO.File]::ReadAllText('%~f0'); $i=$t.IndexOf('#'+'PS_BEGIN'); Invoke-Expression $t.Substring($i)"
-if errorlevel 1 goto :err_ico
-if not exist "%~dp0app-logo.ico" goto :err_ico
-
-echo Generate version.h...
-powershell -NoProfile -ExecutionPolicy Bypass -Command "$d=Get-Date; $s=$d.ToString('yyyy.MM.dd.HHmmss'); $n='{0},{1},{2},{3}' -f $d.Year,($d.Month*100+$d.Day),($d.Hour*100+$d.Minute),$d.Second; Set-Content -Encoding ASCII -Path '%~dp0version.h' -Value ('#define APP_VER_NUM '+$n),('#define APP_VER_STR \"'+$s+'\"')"
-if errorlevel 1 goto :err_rc
-if not exist "%~dp0version.h" goto :err_rc
-
-echo [2/3] Compile resources...
-rc.exe /nologo app.rc
+echo [2/4] Compile resources...
+rc.exe /nologo /i "%~dp0." /i "%~dp0src" /fo app.res "%~dp0src\app.rc"
 if errorlevel 1 goto :err_rc
 
-echo [3/3] Compile and link...
-cl.exe /nologo /std:c++17 /EHsc /MT /DUNICODE /D_UNICODE /utf-8 /W3 main.cpp app.res /Fe:PrinterDriverBackup.exe /link /SUBSYSTEM:WINDOWS /MANIFESTUAC:"level='requireAdministrator' uiAccess='false'"
+echo [3/4] Compile and link...
+cl.exe /nologo /std:c++17 /EHsc /MT /DUNICODE /D_UNICODE /utf-8 /W3 "%~dp0src\main.cpp" app.res /Fe:build\PrinterDriverBackup.exe /link /MANIFEST:EMBED /SUBSYSTEM:WINDOWS /MANIFESTUAC:"level='requireAdministrator' uiAccess='false'"
 if errorlevel 1 goto :err_cl
 
 echo [4/4] Sign exe...
-powershell -NoProfile -ExecutionPolicy Bypass -File "%~dp0sign.ps1" -Path "%~dp0PrinterDriverBackup.exe"
+call :sign
 if errorlevel 1 echo WARNING: signing failed, exe is unsigned.
 
+call :clean
 echo.
-echo Build OK: %~dp0PrinterDriverBackup.exe
+echo Build OK: %~dp0build\PrinterDriverBackup.exe
 pause
+exit /b 0
+
+rem remove intermediate files from the project folder
+:clean
+del /q app.res main.obj genver.obj genver.exe version.h cert.inf >nul 2>&1
+exit /b 0
+
+rem Certificate source: SIGN_PFX (+SIGN_PFX_PASSWORD), else SIGN_THUMBPRINT, else a self-signed cert.
+:sign
+set "TS="
+if defined SIGN_TIMESTAMP_URL set TS=/tr "%SIGN_TIMESTAMP_URL%" /td SHA256
+if defined SIGN_PFX (
+  signtool.exe sign /fd SHA256 %TS% /f "%SIGN_PFX%" /p "%SIGN_PFX_PASSWORD%" build\PrinterDriverBackup.exe
+  exit /b
+)
+if defined SIGN_THUMBPRINT (
+  signtool.exe sign /fd SHA256 %TS% /sha1 %SIGN_THUMBPRINT% build\PrinterDriverBackup.exe
+  exit /b
+)
+set "CN=PrinterDriverBackup Self-Signed"
+certutil.exe -user -store My "%CN%" >nul 2>&1
+if not errorlevel 1 goto :sign_self
+> cert.inf echo [NewRequest]
+>> cert.inf echo Subject = "CN=%CN%"
+>> cert.inf echo RequestType = Cert
+>> cert.inf echo KeyLength = 2048
+>> cert.inf echo KeyUsage = 0x80
+>> cert.inf echo HashAlgorithm = SHA256
+>> cert.inf echo Exportable = TRUE
+>> cert.inf echo ValidityPeriod = Years
+>> cert.inf echo ValidityPeriodUnits = 5
+>> cert.inf echo [EnhancedKeyUsageExtension]
+>> cert.inf echo OID = 1.3.6.1.5.5.7.3.3
+certreq.exe -new -q -f cert.inf PrinterDriverBackup.cer >nul
+if errorlevel 1 exit /b 1
+:sign_self
+signtool.exe sign /fd SHA256 %TS% /a /s My /n "%CN%" build\PrinterDriverBackup.exe
+if errorlevel 1 exit /b 1
+del PrinterDriverBackup.cer >nul 2>&1
+certutil.exe -user -store My "%CN%" PrinterDriverBackup.cer >nul
 exit /b 0
 
 :err_vswhere
 echo ERROR: vswhere.exe not found.
-pause
-exit /b 1
+goto :fail
 :err_vs
 echo ERROR: Visual Studio C++ tools not found.
-pause
-exit /b 1
+goto :fail
 :err_vcvars
 echo ERROR: vcvars64.bat failed.
-pause
-exit /b 1
-:err_png
-echo ERROR: powerpoint.svg not found.
-pause
-exit /b 1
-:err_ico
-echo ERROR: PNG to ICO conversion failed.
-pause
-exit /b 1
+goto :fail
+:err_ver
+echo ERROR: version.h generation failed.
+goto :fail
 :err_rc
 echo ERROR: rc.exe failed.
-pause
-exit /b 1
+goto :fail
 :err_cl
 echo ERROR: compile or link failed.
+:fail
+call :clean
 pause
 exit /b 1
-
-#PS_BEGIN
-$ErrorActionPreference = 'Stop'
-Add-Type -AssemblyName System.Drawing
-# Render powerpoint.svg geometry (48x48 viewBox) to 256px PNG
-$sc = 256 / 48.0
-$logo = New-Object System.Drawing.Bitmap(256, 256, [System.Drawing.Imaging.PixelFormat]::Format32bppArgb)
-$lg = [System.Drawing.Graphics]::FromImage($logo)
-$lg.SmoothingMode = 'HighQuality'; $lg.Clear([System.Drawing.Color]::Transparent)
-$rad = 3 * $sc * 2
-$gp = New-Object System.Drawing.Drawing2D.GraphicsPath
-$x = 6 * $sc; $y = 6 * $sc; $w = 36 * $sc
-$gp.AddArc($x, $y, $rad, $rad, 180, 90); $gp.AddArc($x + $w - $rad, $y, $rad, $rad, 270, 90)
-$gp.AddArc($x + $w - $rad, $y + $w - $rad, $rad, $rad, 0, 90); $gp.AddArc($x, $y + $w - $rad, $rad, $rad, 90, 90); $gp.CloseFigure()
-$lg.FillPath((New-Object System.Drawing.SolidBrush([System.Drawing.ColorTranslator]::FromHtml('#2F88FF'))), $gp)
-$pen = New-Object System.Drawing.Pen([System.Drawing.ColorTranslator]::FromHtml('#333333'), [single](4 * $sc))
-$pen.LineJoin = 'Round'; $lg.DrawPath($pen, $gp)
-$wp = New-Object System.Drawing.Pen([System.Drawing.Color]::White, [single](4 * $sc))
-$wp.LineJoin = 'Round'; $wp.StartCap = 'Round'; $wp.EndCap = 'Round'
-$lg.DrawRectangle($wp, 19 * $sc, 15 * $sc, 10 * $sc, 10 * $sc)
-$lg.DrawLine($wp, 19 * $sc, 33 * $sc, 19 * $sc, 15 * $sc)
-$lg.Dispose()
-$logo.Save($env:ICO_PNG, [System.Drawing.Imaging.ImageFormat]::Png); $logo.Dispose()
-$src = [System.Drawing.Image]::FromFile($env:ICO_PNG)
-$sizes = 16,32,48,256
-$imgs = @()
-foreach ($s in $sizes) {
-  $bmp = New-Object System.Drawing.Bitmap($s, $s, [System.Drawing.Imaging.PixelFormat]::Format32bppArgb)
-  $g = [System.Drawing.Graphics]::FromImage($bmp)
-  $g.InterpolationMode = 'HighQualityBicubic'
-  $g.SmoothingMode = 'HighQuality'
-  $g.PixelOffsetMode = 'HighQuality'
-  $g.Clear([System.Drawing.Color]::Transparent)
-  $r = [Math]::Min($s / $src.Width, $s / $src.Height)
-  $w = $src.Width * $r
-  $h = $src.Height * $r
-  $g.DrawImage($src, ($s - $w) / 2, ($s - $h) / 2, $w, $h)
-  $g.Dispose()
-  $p = New-Object System.IO.MemoryStream
-  $bmp.Save($p, [System.Drawing.Imaging.ImageFormat]::Png)
-  $imgs += ,($p.ToArray())
-  $bmp.Dispose()
-}
-$src.Dispose()
-$ms = New-Object System.IO.MemoryStream
-$bw = New-Object System.IO.BinaryWriter($ms)
-$bw.Write([uint16]0); $bw.Write([uint16]1); $bw.Write([uint16]$sizes.Count)
-$off = 6 + 16 * $sizes.Count
-for ($i = 0; $i -lt $sizes.Count; $i++) {
-  $s = $sizes[$i]
-  if ($s -ge 256) { $d = 0 } else { $d = $s }
-  $bw.Write([byte]$d); $bw.Write([byte]$d); $bw.Write([byte]0); $bw.Write([byte]0)
-  $bw.Write([uint16]1); $bw.Write([uint16]32)
-  $bw.Write([uint32]$imgs[$i].Length); $bw.Write([uint32]$off)
-  $off += $imgs[$i].Length
-}
-foreach ($b in $imgs) { $bw.Write([byte[]]$b) }
-$bw.Flush()
-[System.IO.File]::WriteAllBytes($env:ICO_OUT, $ms.ToArray())

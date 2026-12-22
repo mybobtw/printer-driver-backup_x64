@@ -173,11 +173,17 @@ static void PostLog(HWND h, const ws& s) {
     PostMessageW(h, WM_APP_LOG, 0, (LPARAM) new ws(s));
 }
 
-static void WriteLogFile(const ws& line) {
+// folder for log / settings: the exe folder, or its parent when the exe runs from "build"
+static ws DataDir() {
     wchar_t exe[MAX_PATH];
     GetModuleFileNameW(NULL, exe, MAX_PATH);
     PathRemoveFileSpecW(exe);
-    ws path = ws(exe) + L"\\printer_backup.log";
+    if (_wcsicmp(PathFindFileNameW(exe), L"build") == 0) PathRemoveFileSpecW(exe);
+    return ws(exe);
+}
+
+static void WriteLogFile(const ws& line) {
+    ws path = DataDir() + L"\\printer_backup.log";
     HANDLE h = CreateFileW(path.c_str(), FILE_APPEND_DATA, FILE_SHARE_READ, NULL, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
     if (h == INVALID_HANDLE_VALUE) return;
     LARGE_INTEGER sz;
@@ -231,21 +237,6 @@ static ws SysPath(const wchar_t* rel) {
 }
 
 static ws PnpUtilCmd(const ws& args) { return L"\"" + SysPath(L"pnputil.exe") + L"\" " + args; }
-
-static ws PsCmd(const ws& script) {
-    return L"\"" + SysPath(L"WindowsPowerShell\\v1.0\\powershell.exe") +
-           L"\" -NoProfile -ExecutionPolicy Bypass -Command \"" + script + L"\"";
-}
-
-static ws PsQuote(const ws& s) {
-    ws r = L"'";
-    for (auto c : s) {
-        if (c == L'\'') r += L"''";
-        else if (c == L'"') r += L"\\\"";
-        else r += c;
-    }
-    return r + L"'";
-}
 
 // ---------- printer helpers ----------
 static HANDLE OpenPrinterRead(const ws& name) {
@@ -852,6 +843,114 @@ static bool ApplyShare(HWND hw, const RestoreItem& it) {
     return false;
 }
 
+// Standard TCP/IP port through the port monitor (XcvData), no UI
+struct PortData1 {   // layout of PORT_DATA_1 (tcpxcv.h, not in the SDK)
+    WCHAR sztPortName[64];
+    DWORD dwVersion, dwProtocol, cbSize, dwReserved;
+    WCHAR sztHostAddress[49];
+    WCHAR sztSNMPCommunity[33];
+    DWORD dwDoubleSpool;
+    WCHAR sztQueue[33];
+    WCHAR sztIPAddress[16];
+    BYTE Reserved[540];
+    DWORD dwPortNumber, dwSNMPEnabled, dwSNMPDevIndex;
+};
+
+static DWORD AddTcpPort(const RestoreItem& it) {
+    bool lpr = PortRegDword(it, L"Protocol", 1) == 2;
+    PortData1 d = {};
+    wcsncpy_s(d.sztPortName, it.port.c_str(), _TRUNCATE);
+    d.dwVersion = 1;
+    d.dwProtocol = lpr ? 2 : 1;   // 1 = RAW, 2 = LPR
+    d.cbSize = sizeof(d);
+    wcsncpy_s(d.sztHostAddress, it.ip.c_str(), _TRUNCATE);
+    wcsncpy_s(d.sztSNMPCommunity, PortRegGet(it, L"SNMP Community").c_str(), _TRUNCATE);
+    d.dwDoubleSpool = PortRegDword(it, L"Double Spool", 0);
+    wcsncpy_s(d.sztQueue, PortRegGet(it, L"Queue").c_str(), _TRUNCATE);
+    d.dwPortNumber = PortRegDword(it, L"PortNumber", lpr ? 515 : 9100);
+    d.dwSNMPEnabled = PortRegDword(it, L"SNMP Enabled", 0);
+    d.dwSNMPDevIndex = PortRegDword(it, L"SNMP Index", 1);
+
+    PRINTER_DEFAULTSW pd = { NULL, NULL, SERVER_ACCESS_ADMINISTER };
+    HANDLE h = NULL;
+    if (!OpenPrinterW((LPWSTR)L",XcvMonitor Standard TCP/IP Port", &h, &pd)) return GetLastError();
+    DWORD need = 0, status = 0;
+    BOOL ok = XcvDataW(h, L"AddPort", (PBYTE)&d, sizeof(d), NULL, 0, &need, &status);
+    DWORD err = ok ? status : GetLastError();
+    ClosePrinter(h);
+    return err;
+}
+
+static bool WaitServiceState(SC_HANDLE svc, DWORD state) {
+    for (int i = 0; i < 120; i++) {   // up to 60 s
+        SERVICE_STATUS st = {};
+        if (!QueryServiceStatus(svc, &st)) return false;
+        if (st.dwCurrentState == state) return true;
+        Sleep(500);
+    }
+    return false;
+}
+
+// stop Spooler (and running dependents), start it again, then restart the dependents
+static bool RestartSpooler() {
+    SC_HANDLE scm = OpenSCManagerW(NULL, NULL, SC_MANAGER_CONNECT);
+    if (!scm) return false;
+    SC_HANDLE sp = OpenServiceW(scm, L"Spooler", SERVICE_STOP | SERVICE_START | SERVICE_QUERY_STATUS | SERVICE_ENUMERATE_DEPENDENTS);
+    bool ok = false;
+    if (sp) {
+        std::vector<ws> deps;
+        DWORD need = 0, cnt = 0;
+        EnumDependentServicesW(sp, SERVICE_ACTIVE, NULL, 0, &need, &cnt);
+        if (need) {
+            std::vector<BYTE> b(need);
+            ENUM_SERVICE_STATUSW* e = (ENUM_SERVICE_STATUSW*)b.data();
+            if (EnumDependentServicesW(sp, SERVICE_ACTIVE, e, need, &need, &cnt))
+                for (DWORD i = 0; i < cnt; i++) deps.push_back(e[i].lpServiceName);
+        }
+        SERVICE_STATUS st = {};
+        for (auto& n : deps) {
+            SC_HANDLE s = OpenServiceW(scm, n.c_str(), SERVICE_STOP | SERVICE_QUERY_STATUS);
+            if (!s) continue;
+            ControlService(s, SERVICE_CONTROL_STOP, &st);
+            WaitServiceState(s, SERVICE_STOPPED);
+            CloseServiceHandle(s);
+        }
+        ControlService(sp, SERVICE_CONTROL_STOP, &st);
+        WaitServiceState(sp, SERVICE_STOPPED);
+        if (StartServiceW(sp, 0, NULL) || GetLastError() == ERROR_SERVICE_ALREADY_RUNNING)
+            ok = WaitServiceState(sp, SERVICE_RUNNING);
+        for (auto& n : deps) {
+            SC_HANDLE s = OpenServiceW(scm, n.c_str(), SERVICE_START);
+            if (!s) continue;
+            StartServiceW(s, 0, NULL);
+            CloseServiceHandle(s);
+        }
+        CloseServiceHandle(sp);
+    }
+    CloseServiceHandle(scm);
+    return ok;
+}
+
+// inbox driver first, then each INF of the backup package
+static bool InstallDriver(HWND hw, const RestoreItem& it) {
+    HRESULT hr = InstallPrinterDriverFromPackageW(NULL, NULL, it.driver.c_str(), NULL, 0);
+    if (SUCCEEDED(hr)) return true;
+    WIN32_FIND_DATAW fd;
+    HANDLE f = FindFirstFileW((it.dir + L"\\*.inf").c_str(), &fd);
+    if (f != INVALID_HANDLE_VALUE) {
+        do {
+            ws inf = it.dir + L"\\" + fd.cFileName;
+            wchar_t store[MAX_PATH] = L"";
+            ULONG cch = MAX_PATH;
+            hr = UploadPrinterDriverPackageW(NULL, inf.c_str(), NULL, UPDP_SILENT_UPLOAD, NULL, store, &cch);
+            if (SUCCEEDED(hr)) hr = InstallPrinterDriverFromPackageW(NULL, store, it.driver.c_str(), NULL, 0);
+        } while (FAILED(hr) && FindNextFileW(f, &fd));
+        FindClose(f);
+    }
+    if (FAILED(hr)) PostLog(hw, Fmt(L"[警告] 安裝驅動程式失敗 (HRESULT 0x%08lX)", (unsigned long)hr));
+    return SUCCEEDED(hr);
+}
+
 static bool RestoreOne(HWND hw, const RestoreItem& it) {
     PostLog(hw, Fmt(L"開始還原：%s（%s）", it.name.c_str(), KindText(it.kind)));
     if (it.kind == K_VIRT) {
@@ -885,29 +984,17 @@ static bool RestoreOne(HWND hw, const RestoreItem& it) {
             PostLog(hw, Fmt(L"連接埠 %s 已存在，略過建立", it.port.c_str()));
         } else {
             bool lpr = PortRegDword(it, L"Protocol", 1) == 2;
-            ws script = L"Add-PrinterPort -Name " + PsQuote(it.port);
-            if (lpr) {
-                script += L" -LprHostAddress " + PsQuote(it.ip) + L" -LprQueueName " + PsQuote(PortRegGet(it, L"Queue"));
-                if (PortRegDword(it, L"Byte Count", 0)) script += L" -LprByteCounting";
-            } else {
-                script += L" -PrinterHostAddress " + PsQuote(it.ip);
-                DWORD pn = PortRegDword(it, L"PortNumber", 9100);
-                if (pn != 9100) script += L" -PortNumber " + std::to_wstring(pn);
-            }
             PostLog(hw, Fmt(L"建立連接埠：通訊協定 %s", lpr ? L"LPR" : L"Raw"));
-            if (RunHidden(PsCmd(script), ec))
-                PostLog(hw, Fmt(L"Add-PrinterPort 結束碼 = %lu", ec));
-            else
-                PostLog(hw, Fmt(L"[警告] 無法執行 PowerShell (錯誤碼 %lu)", ec));
+            DWORD pe = AddTcpPort(it);
+            if (pe != ERROR_SUCCESS) PostLog(hw, Fmt(L"[警告] 建立連接埠失敗 (錯誤碼 %lu)", pe));
             if (!PortExists(it.port)) {
                 PostLog(hw, Fmt(L"[警告] 連接埠 %s 仍不存在", it.port.c_str()));
-            } else if (!it.portReg.empty()) {
+            } else if (PortRegDword(it, L"Byte Count", 0)) {   // not covered by XcvData
                 int n = ApplyPortRegistry(it);
-                PostLog(hw, Fmt(L"已還原連接埠設定（SNMP、佇列等）：%d 項", n));
+                PostLog(hw, Fmt(L"已還原連接埠設定：%d 項", n));
                 if (n > 0) {
                     PostLog(hw, L"重新啟動 Print Spooler 以套用連接埠設定 ...");
-                    RunHidden(PsCmd(L"Restart-Service -Name Spooler -Force"), ec);
-                    PostLog(hw, Fmt(L"Restart-Service 結束碼 = %lu", ec));
+                    PostLog(hw, RestartSpooler() ? L"Print Spooler 已重新啟動" : L"[警告] 重新啟動 Print Spooler 失敗");
                 }
             }
         }
@@ -916,17 +1003,8 @@ static bool RestoreOne(HWND hw, const RestoreItem& it) {
     // 3. driver
     if (DriverInstalled(it.driver)) {
         PostLog(hw, Fmt(L"驅動程式 %s 已安裝於系統", it.driver.c_str()));
-    } else {
-        DRIVER_INFO_3W di = {};
-        di.cVersion = 3;
-        di.pName = (LPWSTR)it.driver.c_str();
-        if (AddPrinterDriverW(NULL, 3, (LPBYTE)&di)) {
-            PostLog(hw, L"AddPrinterDriver 成功");
-        } else {
-            PostLog(hw, Fmt(L"[警告] AddPrinterDriver 失敗 (錯誤碼 %lu)，改用 Add-PrinterDriver", GetLastError()));
-            RunHidden(PsCmd(L"Add-PrinterDriver -Name " + PsQuote(it.driver)), ec);
-            PostLog(hw, Fmt(L"Add-PrinterDriver 結束碼 = %lu", ec));
-        }
+    } else if (InstallDriver(hw, it)) {
+        PostLog(hw, L"驅動程式安裝成功");
     }
 
     // 4. printer
@@ -1004,7 +1082,7 @@ static ws StampName(const ws& root, const wchar_t* ext) {
     return root + L"\\" + Fmt(L"%s_%04d%02d%02d_%02d%02d%02d%s", cn, t.wYear, t.wMonth, t.wDay, t.wHour, t.wMinute, t.wSecond, ext);
 }
 
-// ---------- archive helpers: 7z first, then tar.exe, then PowerShell ----------
+// ---------- archive helpers: 7z first, then tar.exe ----------
 static ws Find7z() {
     wchar_t exe[MAX_PATH];
     GetModuleFileNameW(NULL, exe, MAX_PATH);
@@ -1049,11 +1127,6 @@ static bool ZipPack(const ws& zip, const ws& root, const std::vector<ws>& names)
         if (RunHidden(cmd, ec) && ec == 0 && PathFileExistsW(zip.c_str())) { g_arcTool = L"tar.exe"; return true; }
         DeleteFileW(zip.c_str());
     }
-    ws items;
-    for (auto& n : names) items += (items.empty() ? L"" : L",") + PsQuote(root + (root.back() == L'\\' ? L"" : L"\\") + n);
-    ws cmd = PsCmd(L"Compress-Archive -LiteralPath " + items + L" -DestinationPath " + PsQuote(zip) + L" -Force");
-    if (RunHidden(cmd, ec) && ec == 0 && PathFileExistsW(zip.c_str())) { g_arcTool = L"PowerShell Compress-Archive"; return true; }
-    DeleteFileW(zip.c_str());
     return false;
 }
 
@@ -1069,8 +1142,7 @@ static bool ZipUnpack(const ws& zip, const ws& dest) {
         ws cmd = L"\"" + tar + L"\" -x -f \"" + zip + L"\" -C \"" + dest + L"\"";
         if (RunHidden(cmd, ec) && ec == 0) return true;
     }
-    ws cmd = PsCmd(L"Expand-Archive -LiteralPath " + PsQuote(zip) + L" -DestinationPath " + PsQuote(dest) + L" -Force");
-    return RunHidden(cmd, ec) && ec == 0;
+    return false;
 }
 
 static void DeleteTree(const ws& dir) {
@@ -1094,7 +1166,7 @@ static bool ZipBackups(HWND hw, const ws& root, const std::vector<PrinterInfo>& 
     ws zip = StampName(root, L".zip");
     PostLog(hw, Fmt(L"壓縮備份：%s", zip.c_str()));
     if (!ZipPack(zip, root, names)) {
-        PostLog(hw, L"[失敗] 壓縮失敗（7-Zip、tar.exe、PowerShell 皆無法使用），保留未壓縮的資料夾");
+        PostLog(hw, L"[失敗] 壓縮失敗（7-Zip、tar.exe 皆無法使用；可把 7z.exe 與 7z.dll 放在程式資料夾），保留未壓縮的資料夾");
         return false;
     }
     PostLog(hw, Fmt(L"壓縮工具：%s", g_arcTool.c_str()));
@@ -1645,12 +1717,9 @@ static BOOL CALLBACK SetFontProc(HWND h, LPARAM f) {
     return TRUE;
 }
 
-// ---------- app settings (PrinterDriverBackup.xml next to the exe) ----------
+// ---------- app settings (PrinterDriverBackup.xml in DataDir) ----------
 static ws SettingsPath() {
-    wchar_t exe[MAX_PATH];
-    GetModuleFileNameW(NULL, exe, MAX_PATH);
-    PathRemoveFileSpecW(exe);
-    return ws(exe) + L"\\PrinterDriverBackup.xml";
+    return DataDir() + L"\\PrinterDriverBackup.xml";
 }
 
 static void SaveSettings() {
