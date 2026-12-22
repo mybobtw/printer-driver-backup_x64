@@ -1,0 +1,26 @@
+# build outputs
+*.exe
+*.obj
+*.res
+*.pdb
+*.ilk
+*.exp
+*.lib
+*.manifest
+version.h
+app-logo.ico
+app-logo.png
+WRAP-logo.ico
+
+# machine-specific data
+*.log
+PrinterDriverBackup.xml
+*.cer
+*.pfx
+*.zip
+*.printerExport
+
+# tools
+.claude/
+.vs/
+graphify-out/

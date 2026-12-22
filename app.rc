@@ -1,0 +1,38 @@
+﻿#pragma code_page(65001)
+#include <windows.h>
+#include <winver.h>
+#include "resource.h"
+#include "version.h"
+
+LANGUAGE LANG_CHINESE, SUBLANG_CHINESE_TRADITIONAL
+
+IDI_MAIN_ICON ICON   "app-logo.ico"
+IDR_LOGO_PNG  RCDATA "app-logo.png"
+
+
+VS_VERSION_INFO VERSIONINFO
+ FILEVERSION    APP_VER_NUM
+ PRODUCTVERSION APP_VER_NUM
+ FILEFLAGSMASK  0x3fL
+ FILEFLAGS      0x0L
+ FILEOS         VOS_NT_WINDOWS32
+ FILETYPE       VFT_APP
+ FILESUBTYPE    0x0L
+BEGIN
+    BLOCK "StringFileInfo"
+    BEGIN
+        BLOCK "040404B0"
+        BEGIN
+            VALUE "FileDescription", "備份還原印表機驅動程式"
+            VALUE "FileVersion",     APP_VER_STR
+            VALUE "InternalName",    "PrinterDriverBackup"
+            VALUE "OriginalFilename","PrinterDriverBackup.exe"
+            VALUE "ProductName",     "備份還原印表機驅動程式"
+            VALUE "ProductVersion",  APP_VER_STR
+        END
+    END
+    BLOCK "VarFileInfo"
+    BEGIN
+        VALUE "Translation", 0x0404, 1200
+    END
+END
